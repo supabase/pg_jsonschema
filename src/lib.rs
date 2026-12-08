@@ -40,7 +40,7 @@ fn jsonb_errors(validator: &Validator<Jsonb>, instance: &RawJsonb) -> Vec<String
 
 #[pg_extern(immutable, strict, parallel_safe)]
 fn jsonschema_is_valid(schema: Json) -> bool {
-    match jsonschema::meta::validate(&schema.0) {
+    match jsonschema::validator_for(&schema.0) {
         Ok(_) => true,
         Err(err) => {
             notice!("Invalid JSON schema at path: {}", err.instance_path());
@@ -617,6 +617,35 @@ mod tests {
     fn test_jsonschema_unknown_specification() {
         assert!(!crate::jsonschema_is_valid(Json(json!({
             "$schema": "invalid-uri", "type": "string"
+        }))));
+    }
+
+    #[pg_test]
+    fn test_jsonschema_is_not_valid_invalid_pattern() {
+        assert!(!crate::jsonschema_is_valid(Json(json!({
+            "type": "string", "pattern": "(["
+        }))));
+    }
+
+    #[pg_test]
+    fn test_jsonschema_is_not_valid_missing_ref() {
+        assert!(!crate::jsonschema_is_valid(Json(json!({
+            "$ref": "#/$defs/missing"
+        }))));
+    }
+
+    #[pg_test]
+    fn test_jsonschema_is_not_valid_remote_ref() {
+        assert!(!crate::jsonschema_is_valid(Json(json!({
+            "$ref": "https://example.com/address.json"
+        }))));
+    }
+
+    #[pg_test]
+    fn test_jsonschema_is_valid_local_ref() {
+        assert!(crate::jsonschema_is_valid(Json(json!({
+            "$defs": { "name": { "type": "string" } },
+            "properties": { "name": { "$ref": "#/$defs/name" } }
         }))));
     }
 
