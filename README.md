@@ -42,7 +42,8 @@ jsonb_matches_schema(schema json, instance jsonb) returns bool
 and
 
 ```sql
--- Validates whether a json *schema* is valid
+-- Validates whether a json *schema* is valid and compiles in this extension
+-- Remote `$ref`s are not supported: a schema that needs one fetched is invalid
 jsonschema_is_valid(schema json) returns bool
 ```
 
