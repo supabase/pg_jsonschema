@@ -869,6 +869,26 @@ mod tests {
         .unwrap();
     }
 
+    #[pg_test]
+    #[should_panic(
+        expected = r#"datum must refer to a valid json varlena: Error("recursion limit exceeded", line: 1, column: 128)"#
+    )]
+    fn test_json_matches_schema_deep_instance() {
+        Spi::run(
+            r#"SELECT json_matches_schema('{"type":"array"}', (repeat('[', 200) || repeat(']', 200))::json)"#,
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(
+        expected = r#"datum must refer to a valid json varlena: Error("lone leading surrogate in hex escape", line: 1, column: 7)"#
+    )]
+    fn test_jsonschema_validation_errors_lone_surrogate() {
+        Spi::run(r#"SELECT jsonschema_validation_errors('{"type":"number"}', '"\udc00"'::json)"#)
+            .unwrap();
+    }
+
     // Reporting an instance nested this deep is refused rather than overflowing the stack.
     #[pg_test]
     #[should_panic(expected = "maximum nesting depth")]

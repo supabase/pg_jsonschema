@@ -60,6 +60,7 @@ impl FromDatum for RawJson {
         if is_null {
             return None;
         }
+        // `_packed` keeps a short header instead of copying; `varlena_to_byte_slice` reads both.
         Some(RawJson(unsafe {
             pg_sys::pg_detoast_datum_packed(datum.cast_mut_ptr())
         }))
