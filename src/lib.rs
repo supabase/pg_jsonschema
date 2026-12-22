@@ -43,7 +43,10 @@ fn jsonschema_is_valid(schema: Json) -> bool {
     match jsonschema::validator_for(&schema.0) {
         Ok(_) => true,
         Err(err) => {
-            notice!("Invalid JSON schema at path: {}", err.instance_path());
+            notice!(
+                "Invalid JSON schema at path '{}': {err}",
+                err.instance_path()
+            );
             false
         }
     }
