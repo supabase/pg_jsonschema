@@ -108,6 +108,48 @@ pub(crate) unsafe fn fn_extra_get_or_compile<F: Cached>(
 
         // Cold path: allocate in fn_mcxt.
         let validator = get_or_compile(&schema.decode().value);
+        fn_extra_insert(
+            flinfo,
+            schema.stored_bytes().to_vec(),
+            &validator,
+            const_schema_arg,
+        );
+        validator
+    }
+}
+
+/// Returns a compiled validator for a schema passed as `json`, or the error it does not compile
+/// with.
+///
+/// Only a constant uses L1. Any other schema is looked up in L2 by its text on every call, so
+/// nothing is kept per callsite.
+///
+/// # Safety
+/// `fcinfo` must be a valid, non-null `FunctionCallInfo` for the current call.
+pub(crate) unsafe fn fn_extra_get_or_compile_json<F: Cached>(
+    schema: &SchemaArg<Json>,
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> Result<Arc<jsonschema::Validator<F>>, jsonschema::ValidationError<'static>> {
+    unsafe {
+        let flinfo = (*fcinfo).flinfo;
+        if let Some(cached) = ((*flinfo).fn_extra as *const FnExtraCache<F>).as_ref() {
+            return Ok(Arc::clone(&cached.validator));
+        }
+        let validator = cache::get_or_compile_json(schema.text())?;
+        if schema_arg_is_const(flinfo) {
+            fn_extra_insert(flinfo, Vec::new(), &validator, true);
+        }
+        Ok(validator)
+    }
+}
+
+unsafe fn fn_extra_insert<F: Cached>(
+    flinfo: *mut pg_sys::FmgrInfo,
+    stored: Vec<u8>,
+    validator: &Arc<jsonschema::Validator<F>>,
+    const_schema_arg: bool,
+) {
+    unsafe {
         let fn_mcxt = (*flinfo).fn_mcxt;
         let old_mcxt = pg_sys::MemoryContextSwitchTo(fn_mcxt);
 
@@ -116,8 +158,8 @@ pub(crate) unsafe fn fn_extra_get_or_compile<F: Cached>(
         std::ptr::write(
             cache_ptr,
             FnExtraCache {
-                stored: schema.stored_bytes().to_vec(),
-                validator: Arc::clone(&validator),
+                stored,
+                validator: Arc::clone(validator),
                 const_schema_arg,
                 callback: pg_sys::MemoryContextCallback {
                     func: Some(drop_fn_extra_cache::<F>),
@@ -132,7 +174,5 @@ pub(crate) unsafe fn fn_extra_get_or_compile<F: Cached>(
             std::ptr::addr_of_mut!((*cache_ptr).callback),
         );
         pg_sys::MemoryContextSwitchTo(old_mcxt);
-
-        validator
     }
 }
