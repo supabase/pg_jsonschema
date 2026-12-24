@@ -409,6 +409,34 @@ mod tests {
         assert_eq!(result, 3);
     }
 
+    // Callers such as `OidFunctionCall` keep the `FmgrInfo` on the stack, so it can be gone when
+    // the memory context holding the callsite entry is reset.
+    #[pg_test]
+    fn test_callsite_cache_outlives_flinfo() {
+        let function =
+            Spi::get_one::<pg_sys::Oid>("SELECT 'jsonb_matches_compiled_schema'::regproc::oid")
+                .unwrap()
+                .unwrap();
+        let schema = crate::JsonSchema::compile(json!({"type": "integer"})).into_datum();
+        let instance = JsonB(json!(1)).into_datum();
+        let mut flinfo = pg_sys::FmgrInfo::default();
+        let mut context = PgMemoryContexts::new("callsite");
+        unsafe {
+            pg_sys::fmgr_info_cxt(function, &mut flinfo, context.value());
+            let result = pg_sys::FunctionCall2Coll(
+                &mut flinfo,
+                pg_sys::InvalidOid,
+                schema.unwrap(),
+                instance.unwrap(),
+            );
+            assert!(bool::from_datum(result, false).unwrap());
+            let entry = flinfo.fn_extra;
+            assert!(!entry.is_null());
+            context.reset();
+            assert_eq!(flinfo.fn_extra, entry);
+        }
+    }
+
     #[pg_test]
     fn test_check_constraint_with_compiled_schema() {
         Spi::run(

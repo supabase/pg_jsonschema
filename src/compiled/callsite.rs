@@ -18,20 +18,16 @@ struct FnExtraCache<F: Cached> {
     /// The schema datum as stored, compared before anything is detoasted or decoded.
     stored: Vec<u8>,
     validator: Arc<jsonschema::Validator<F>>,
-    info: *mut pg_sys::FmgrInfo,
     const_schema_arg: bool,
     /// MemoryContextCallback; fires `drop_fn_extra_cache` when fn_mcxt is reset.
     callback: pg_sys::MemoryContextCallback,
 }
 
 unsafe extern "C-unwind" fn drop_fn_extra_cache<F: Cached>(arg: *mut std::ffi::c_void) {
-    // PG calls callbacks before freeing memory, so `entry` and `(*entry).flinfo` are
-    // still valid. Null fn_extra first so any re-entrant drop sees a clean slate.
-    unsafe {
-        let entry = arg as *mut FnExtraCache<F>;
-        (*(*entry).info).fn_extra = std::ptr::null_mut();
-        std::ptr::drop_in_place(entry);
-    }
+    // PG calls callbacks before freeing memory, so the entry is still valid. The `FmgrInfo`
+    // pointing to it may not be: `fn_mcxt` can outlive it, as when `OidFunctionCall` keeps it
+    // on the stack.
+    unsafe { std::ptr::drop_in_place(arg as *mut FnExtraCache<F>) };
 }
 
 /// `get_fn_expr_arg_stable` also accepts `PARAM_EXTERN` params, whose value changes between
@@ -98,7 +94,6 @@ pub(crate) unsafe fn fn_extra_get_or_compile<F: Cached>(
                 FnExtraCache {
                     stored: schema.stored_bytes().to_vec(),
                     validator: Arc::clone(&validator),
-                    info: flinfo,
                     const_schema_arg,
                     callback: pg_sys::MemoryContextCallback {
                         func: Some(drop_fn_extra_cache::<F>),
@@ -123,7 +118,6 @@ pub(crate) unsafe fn fn_extra_get_or_compile<F: Cached>(
             FnExtraCache {
                 stored: schema.stored_bytes().to_vec(),
                 validator: Arc::clone(&validator),
-                info: flinfo,
                 const_schema_arg,
                 callback: pg_sys::MemoryContextCallback {
                     func: Some(drop_fn_extra_cache::<F>),
