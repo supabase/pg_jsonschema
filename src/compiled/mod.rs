@@ -8,7 +8,7 @@ use pgrx::*;
 use serde_json::Value;
 
 pub(crate) use arg::SchemaArg;
-pub(crate) use callsite::fn_extra_get_or_compile;
+pub(crate) use callsite::{fn_extra_get_or_compile, fn_extra_get_or_compile_json};
 
 /// JSON schema is stored as its canonical JSON string.
 ///

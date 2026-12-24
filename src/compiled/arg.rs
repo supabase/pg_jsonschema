@@ -1,9 +1,11 @@
-use pgrx::{FromDatum, pg_sys};
+use std::marker::PhantomData;
+
+use pgrx::{FromDatum, Json, pg_sys};
 
 use super::JsonSchema;
 
-/// A `jsonschema` argument as stored, decoded only on demand.
-pub struct SchemaArg(pg_sys::Datum);
+/// A schema argument as stored, decoded only on demand.
+pub struct SchemaArg<T = JsonSchema>(pg_sys::Datum, PhantomData<T>);
 
 impl SchemaArg {
     /// The datum's bytes as stored: a TOAST pointer or the inline value. Stored values are
@@ -18,17 +20,26 @@ impl SchemaArg {
     }
 }
 
-impl FromDatum for SchemaArg {
+impl SchemaArg<Json> {
+    /// The `json` text, detoasted but not parsed.
+    pub fn text(&self) -> &[u8] {
+        unsafe {
+            pgrx::varlena_to_byte_slice(pg_sys::pg_detoast_datum_packed(self.0.cast_mut_ptr()))
+        }
+    }
+}
+
+impl<T> FromDatum for SchemaArg<T> {
     unsafe fn from_polymorphic_datum(
         datum: pg_sys::Datum,
         is_null: bool,
         _typoid: pg_sys::Oid,
     ) -> Option<Self> {
-        (!is_null).then_some(SchemaArg(datum))
+        (!is_null).then_some(SchemaArg(datum, PhantomData))
     }
 }
 
-unsafe impl<'fcx> pgrx::callconv::ArgAbi<'fcx> for SchemaArg {
+unsafe impl<'fcx, T> pgrx::callconv::ArgAbi<'fcx> for SchemaArg<T> {
     unsafe fn unbox_arg_unchecked(arg: pgrx::callconv::Arg<'_, 'fcx>) -> Self {
         let index = arg.index();
         unsafe { arg.unbox_arg_using_from_datum() }
@@ -36,4 +47,5 @@ unsafe impl<'fcx> pgrx::callconv::ArgAbi<'fcx> for SchemaArg {
     }
 }
 
-pgrx::impl_sql_translatable!(SchemaArg, "jsonschema");
+pgrx::impl_sql_translatable!(SchemaArg<JsonSchema>, "jsonschema");
+pgrx::impl_sql_translatable!(SchemaArg<Json>, "json");
