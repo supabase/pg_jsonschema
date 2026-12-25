@@ -7,20 +7,29 @@ use jsonschema::{
 };
 use pgrx::*;
 
-use compiled::{JsonSchema, SchemaArg, fn_extra_get_or_compile};
+use compiled::{JsonSchema, SchemaArg, fn_extra_get_or_compile, fn_extra_get_or_compile_json};
 use raw::RawJsonb;
 
 pg_module_magic!();
 
 #[pg_extern(immutable, strict, parallel_safe)]
-fn json_matches_schema(schema: Json, instance: Json) -> bool {
-    jsonschema::is_valid(&schema.0, &instance.0)
+fn json_matches_schema(
+    schema: SchemaArg<Json>,
+    instance: Json,
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> bool {
+    unsafe { fn_extra_get_or_compile_json::<SerdeJson>(&schema, fcinfo) }
+        .expect("Invalid schema")
+        .is_valid(&instance.0)
 }
 
 #[pg_extern(immutable, strict, parallel_safe)]
-fn jsonb_matches_schema(schema: Json, instance: RawJsonb) -> bool {
-    jsonschema::options_for::<Jsonb>()
-        .build(&schema.0)
+fn jsonb_matches_schema(
+    schema: SchemaArg<Json>,
+    instance: RawJsonb,
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> bool {
+    unsafe { fn_extra_get_or_compile_json::<Jsonb>(&schema, fcinfo) }
         .unwrap_or_else(|err| error!("invalid JSON schema: {err}"))
         .is_valid(Jsonb::root(instance.as_bytes()))
 }
@@ -50,8 +59,12 @@ fn jsonschema_is_valid(schema: Json) -> bool {
 }
 
 #[pg_extern(immutable, strict, parallel_safe)]
-fn jsonschema_validation_errors(schema: Json, instance: Json) -> Vec<String> {
-    let validator = match jsonschema::validator_for(&schema.0) {
+fn jsonschema_validation_errors(
+    schema: SchemaArg<Json>,
+    instance: Json,
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> Vec<String> {
+    let validator = match unsafe { fn_extra_get_or_compile_json::<SerdeJson>(&schema, fcinfo) } {
         Ok(v) => v,
         Err(err) => return vec![err.to_string()],
     };
@@ -161,6 +174,22 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(errors, expected_errors);
+    }
+
+    fn call_json_matches_schema(schema: &str, instance: &str) -> bool {
+        Spi::get_one::<bool>(&format!(
+            "SELECT json_matches_schema('{schema}', '{instance}')"
+        ))
+        .unwrap()
+        .unwrap()
+    }
+
+    fn call_jsonschema_validation_errors(schema: &str, instance: &str) -> Vec<String> {
+        Spi::get_one::<Vec<String>>(&format!(
+            "SELECT jsonschema_validation_errors('{schema}', '{instance}')"
+        ))
+        .unwrap()
+        .unwrap()
     }
 
     fn call_jsonb_validation_errors_compiled(
@@ -409,6 +438,34 @@ mod tests {
         assert_eq!(result, 3);
     }
 
+    // Callers such as `OidFunctionCall` keep the `FmgrInfo` on the stack, so it can be gone when
+    // the memory context holding the callsite entry is reset.
+    #[pg_test]
+    fn test_callsite_cache_outlives_flinfo() {
+        let function =
+            Spi::get_one::<pg_sys::Oid>("SELECT 'jsonb_matches_compiled_schema'::regproc::oid")
+                .unwrap()
+                .unwrap();
+        let schema = crate::JsonSchema::compile(json!({"type": "integer"})).into_datum();
+        let instance = JsonB(json!(1)).into_datum();
+        let mut flinfo = pg_sys::FmgrInfo::default();
+        let mut context = PgMemoryContexts::new("callsite");
+        unsafe {
+            pg_sys::fmgr_info_cxt(function, &mut flinfo, context.value());
+            let result = pg_sys::FunctionCall2Coll(
+                &mut flinfo,
+                pg_sys::InvalidOid,
+                schema.unwrap(),
+                instance.unwrap(),
+            );
+            assert!(bool::from_datum(result, false).unwrap());
+            let entry = flinfo.fn_extra;
+            assert!(!entry.is_null());
+            context.reset();
+            assert_eq!(flinfo.fn_extra, entry);
+        }
+    }
+
     #[pg_test]
     fn test_check_constraint_with_compiled_schema() {
         Spi::run(
@@ -424,6 +481,168 @@ mod tests {
         )
         .unwrap();
         Spi::run(r#"INSERT INTO test_compiled_check VALUES ('{"name":"alice"}')"#).unwrap();
+    }
+
+    // Each statement evaluates the constraints at new callsites.
+    #[pg_test]
+    #[should_panic(expected = "violates check constraint \"test_json_check_b_check\"")]
+    fn test_check_constraint_with_json_schema() {
+        Spi::run(
+            r#"
+            CREATE TEMP TABLE test_json_check (
+                a jsonb CHECK (jsonb_matches_schema('{"type":"string"}', a)),
+                b json CHECK (json_matches_schema('{"type":"integer"}', b))
+            )
+            "#,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            Spi::run(r#"INSERT INTO test_json_check VALUES ('"x"', '1'), ('"y"', '2')"#).unwrap();
+        }
+        Spi::run(r#"INSERT INTO test_json_check VALUES ('"x"', '1'), ('"x"', '"x"')"#).unwrap();
+    }
+
+    // Each callsite sees its schema change on every row, and each schema comes back.
+    #[pg_test]
+    fn test_json_schema_column() {
+        let result = Spi::get_one::<i64>(
+            r#"
+            WITH data(s, a, b) AS (
+                VALUES
+                    ('{"type":"string"}'::json, false, true),
+                    ('{"type":"integer"}', true, false),
+                    ('{"type":["integer","string"]}', true, true)
+            ),
+            rows AS MATERIALIZED (
+                SELECT s, a, b FROM generate_series(1, 4) round, data ORDER BY round
+            )
+            SELECT count(*) FROM rows
+            WHERE jsonb_matches_schema(s, '1') = a
+                AND jsonb_matches_schema(s, '"x"') = b
+                AND json_matches_schema(s, '1') = a
+                AND json_matches_schema(s, '"x"') = b
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, 12);
+    }
+
+    #[pg_test]
+    fn test_validation_errors_json_schema_column() {
+        let errors = Spi::get_one::<Vec<String>>(
+            r#"
+            WITH data(i, s) AS (
+                VALUES
+                    (1, '{"type":"string"}'::json),
+                    (2, '{"type":"obj"}'),
+                    (3, '{"type":"string"}'),
+                    (4, '{"type":"integer"}'),
+                    (5, '{"type":"obj"}'),
+                    (6, '{"type":"null"}')
+            )
+            SELECT array_agg(array_to_string(jsonschema_validation_errors(s, '1'), ';') ORDER BY i)
+            FROM data
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let invalid =
+            r#""obj" is not valid under any of the schemas listed in the 'anyOf' keyword"#;
+        assert_eq!(
+            errors,
+            [
+                r#"1 is not of type "string""#,
+                invalid,
+                r#"1 is not of type "string""#,
+                "",
+                invalid,
+                r#"1 is not of type "null""#,
+            ]
+        );
+    }
+
+    #[pg_test]
+    fn test_plpgsql_variable_json_schema() {
+        Spi::run(
+            r#"
+            DO $$
+            DECLARE
+                s json;
+                results text := '';
+            BEGIN
+                FOREACH s IN ARRAY ARRAY['{"type":"string"}', '{"type":"integer"}', '{"type":"string"}']::json[] LOOP
+                    results := results
+                        || jsonb_matches_schema(s, '42')
+                        || json_matches_schema(s, '42')
+                        || cardinality(jsonschema_validation_errors(s, '42'));
+                END LOOP;
+                IF results <> 'falsefalse1truetrue0falsefalse1' THEN
+                    RAISE EXCEPTION 'unexpected results: %', results;
+                END IF;
+            END
+            $$;
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_toasted_json_schema_column() {
+        Spi::run(
+            r#"
+            CREATE TEMP TABLE big_json_schemas(s json);
+            ALTER TABLE big_json_schemas ALTER COLUMN s SET STORAGE EXTERNAL;
+            INSERT INTO big_json_schemas VALUES
+                (('{"type":"string","description":"' || repeat('x', 100000) || '"}')::json),
+                (('{"type":"integer","description":"' || repeat('x', 99999) || '"}')::json);
+            "#,
+        )
+        .unwrap();
+        let result = Spi::get_one::<i64>(
+            r#"
+            SELECT count(*)
+            FROM big_json_schemas, (VALUES ('"a"'::jsonb), ('1'::jsonb), ('"b"'::jsonb)) AS v(doc)
+            WHERE jsonb_matches_schema(s, doc) AND json_matches_schema(s, doc::json)
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, 3);
+    }
+
+    // `1.0` and `1` are one canonical schema, but an error quotes the schema it was given.
+    #[pg_test]
+    fn test_json_schema_keeps_its_spelling() {
+        Spi::run(r#"SELECT '{"maximum":1.0}'::jsonschema"#).unwrap();
+        let errors = call_jsonschema_validation_errors(r#"{"maximum":1}"#, "2");
+        assert_eq!(errors, ["2 is greater than the maximum of 1"]);
+        let errors = call_jsonschema_validation_errors(r#"{"maximum":1.0}"#, "2");
+        assert_eq!(errors, ["2 is greater than the maximum of 1.0"]);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Invalid schema: ValidationError {")]
+    fn test_json_matches_schema_does_not_compile() {
+        Spi::run(r#"SELECT json_matches_schema('{"type":"obj"}', '1')"#).unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "invalid JSON schema: \"obj\" is not valid under any of the schemas")]
+    fn test_jsonb_matches_schema_does_not_compile() {
+        Spi::run(r#"SELECT jsonb_matches_schema('{"type":"obj"}', '1')"#).unwrap();
+    }
+
+    // `json` stores a schema nested this deep, but `serde_json` refuses to parse it.
+    #[pg_test]
+    #[should_panic(
+        expected = r#"datum must refer to a valid json varlena: Error("recursion limit exceeded""#
+    )]
+    fn test_jsonb_matches_schema_deep_schema() {
+        Spi::run(
+            r#"SELECT jsonb_matches_schema((repeat('{"not":', 200) || 'true' || repeat('}', 200))::json, '1')"#,
+        )
+        .unwrap();
     }
 
     #[pg_test]
@@ -490,44 +709,36 @@ mod tests {
 
     #[pg_test]
     fn test_jsonschema_validation_errors_invalid_schema() {
-        let errors = crate::jsonschema_validation_errors(
-            Json(json!({ "enum": 1 })),
-            Json(json!("anything")),
-        );
+        let errors = call_jsonschema_validation_errors(r#"{"enum": 1}"#, r#""anything""#);
         assert!(!errors.is_empty());
     }
 
     #[pg_test]
     fn test_json_matches_schema_rs() {
-        let max_length: i32 = 5;
-        assert!(crate::json_matches_schema(
-            Json(json!({ "maxLength": max_length })),
-            Json(json!("foo")),
-        ));
+        assert!(call_json_matches_schema(r#"{"maxLength": 5}"#, r#""foo""#));
     }
 
     #[pg_test]
     fn test_json_not_matches_schema_rs() {
-        let max_length: i32 = 5;
-        assert!(!crate::json_matches_schema(
-            Json(json!({ "maxLength": max_length })),
-            Json(json!("foobar")),
+        assert!(!call_json_matches_schema(
+            r#"{"maxLength": 5}"#,
+            r#""foobar""#
         ));
     }
 
     #[pg_test]
     fn test_json_matches_schema_arbitrary_precision() {
-        assert!(crate::json_matches_schema(
-            Json(json!({ "type": "number", "multipleOf": 0.1 })),
-            Json(json!(17.2)),
+        assert!(call_json_matches_schema(
+            r#"{"type": "number", "multipleOf": 0.1}"#,
+            "17.2"
         ));
-        assert!(crate::json_matches_schema(
-            Json(json!({ "type": "number", "multipleOf": 0.2 })),
-            Json(json!(17.2)),
+        assert!(call_json_matches_schema(
+            r#"{"type": "number", "multipleOf": 0.2}"#,
+            "17.2"
         ));
-        assert!(!crate::json_matches_schema(
-            Json(json!({ "type": "number", "multipleOf": 0.3 })),
-            Json(json!(17.2)),
+        assert!(!call_json_matches_schema(
+            r#"{"type": "number", "multipleOf": 0.3}"#,
+            "17.2"
         ));
     }
 
@@ -622,49 +833,38 @@ mod tests {
 
     #[pg_test]
     fn test_jsonschema_validation_errors_none() {
-        let errors = crate::jsonschema_validation_errors(
-            Json(json!({ "maxLength": 4 })),
-            Json(json!("foo")),
-        );
+        let errors = call_jsonschema_validation_errors(r#"{"maxLength": 4}"#, r#""foo""#);
         assert!(errors.is_empty());
     }
 
     #[pg_test]
     fn test_jsonschema_validation_erros_one() {
-        let errors = crate::jsonschema_validation_errors(
-            Json(json!({ "maxLength": 4 })),
-            Json(json!("123456789")),
-        );
-        assert!(errors.len() == 1);
-        assert!(errors[0] == *"\"123456789\" is longer than 4 characters");
+        let errors = call_jsonschema_validation_errors(r#"{"maxLength": 4}"#, r#""123456789""#);
+        assert_eq!(errors, [r#""123456789" is longer than 4 characters"#]);
     }
 
     #[pg_test]
     fn test_jsonschema_validation_errors_multiple() {
-        let errors = crate::jsonschema_validation_errors(
-            Json(json!(
-            {
+        let errors = call_jsonschema_validation_errors(
+            r#"{
                 "type": "object",
                 "properties": {
-                    "foo": {
-                        "type": "string"
-                    },
-                    "bar": {
-                        "type": "number"
-                    },
-                    "baz": {
-                        "type": "boolean"
-                    },
-                    "additionalProperties": false,
+                    "foo": {"type": "string"},
+                    "bar": {"type": "number"},
+                    "baz": {"type": "boolean"},
+                    "additionalProperties": false
                 }
-            })),
-            Json(json!({"foo": 1, "bar": [], "baz": "1"})),
+            }"#,
+            r#"{"foo": 1, "bar": [], "baz": "1"}"#,
         );
-
-        assert!(errors.len() == 3);
-        assert!(errors[0] == *"[] is not of type \"number\"");
-        assert!(errors[1] == *"\"1\" is not of type \"boolean\"");
-        assert!(errors[2] == *"1 is not of type \"string\"");
+        assert_eq!(
+            errors,
+            [
+                r#"[] is not of type "number""#,
+                r#""1" is not of type "boolean""#,
+                r#"1 is not of type "string""#,
+            ]
+        );
     }
     // The `jsonb` functions read the datum in place; the `json` ones parse text into
     // `serde_json`. Both must give the same verdict.

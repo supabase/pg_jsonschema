@@ -53,9 +53,11 @@ and
 jsonschema_validation_errors(schema json, instance json) returns text[]
 ```
 
+All but `jsonschema_is_valid` cache the compiled schema for the connection, so it isn't recompiled for every row.
+
 ### Compiled schema type
 
-For repeated validation against the same schema, cast it to `jsonschema` once. The validator is compiled and cached per callsite, avoiding recompilation on every row.
+Cast a schema to `jsonschema` to check it when it's stored. The cast fails if the schema doesn't compile. These functions cache it the same way.
 
 ```sql
 -- Validates a json instance against a pre-compiled schema
@@ -65,7 +67,7 @@ json_matches_compiled_schema(schema jsonschema, instance json) returns bool
 jsonb_matches_compiled_schema(schema jsonschema, instance jsonb) returns bool
 
 -- Returns validation errors for a json instance
-jsonschema_validation_errors_compiled(schema jsonschema, instance json) returns text[]
+json_validation_errors_compiled(schema jsonschema, instance json) returns text[]
 
 -- Returns validation errors for a jsonb instance
 jsonb_validation_errors_compiled(schema jsonschema, instance jsonb) returns text[]
@@ -251,14 +253,3 @@ from
 ```
 
 for comparison, the equivalent test using postgres-json-schema's `validate_json_schema` function ran in 245 ms. pg_jsonschema's ~3.3x speedup on this example JSON schema grows quickly as the schema becomes more complex.
-
-### Compiled schema type
-
-Using the same schema and 20k inserts:
-
-| Method | 20k inserts |
-| ------ | ----------- |
-| `jsonb_matches_schema` — recompiles every row | ~75 ms |
-| `jsonb_matches_compiled_schema` — compiled once, cached | ~19 ms |
-
-~4x speedup; the gain grows with schema complexity since compilation cost is paid only once per callsite.
