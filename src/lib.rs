@@ -17,7 +17,7 @@ fn json_matches_schema(schema: Json, instance: RawJson) -> bool {
     let document = instance.parse();
     jsonschema::options_for::<JsonText>()
         .build(&schema.0)
-        .expect("Invalid schema")
+        .unwrap_or_else(|err| error!("Invalid schema: {err}"))
         .is_valid(document.root())
 }
 
@@ -520,7 +520,9 @@ mod tests {
     }
 
     #[pg_test]
-    #[should_panic(expected = "Invalid schema: ")]
+    #[should_panic(
+        expected = "Invalid schema: \"obj\" is not valid under any of the schemas listed in the 'anyOf' keyword"
+    )]
     fn test_json_matches_schema_invalid_schema() {
         Spi::run(r#"SELECT json_matches_schema('{"type": "obj"}', '1')"#).unwrap();
     }
